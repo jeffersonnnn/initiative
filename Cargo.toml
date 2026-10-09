@@ -1,0 +1,18 @@
+[package]
+name = "initiative"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny CLI turn-order tracker for tabletop RPG combat encounters"
+license = "MIT"
+readme = "README.md"
+keywords = ["rpg", "tabletop", "initiative", "cli", "dnd"]
+categories = ["command-line-utilities", "games"]
+
+[dependencies]
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+lto = true
+strip = true
