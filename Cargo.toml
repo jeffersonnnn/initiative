@@ -5,14 +5,28 @@ edition = "2021"
 description = "A tiny CLI turn-order tracker for tabletop RPG combat encounters"
 license = "MIT"
 readme = "README.md"
-keywords = ["rpg", "tabletop", "initiative", "cli", "dnd"]
+keywords = ["ttrpg", "initiative", "dnd", "cli", "combat"]
 categories = ["command-line-utilities", "games"]
+rust-version = "1.70"
+
+[[bin]]
+name = "initiative"
+path = "src/main.rs"
 
 [dependencies]
-rand = "0.8"
-serde = { version = "1", features = ["derive"] }
+# Command-line argument parsing
+clap = { version = "4.5", features = ["derive"] }
+# Serialization for saving and loading encounters
+serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+# Dice rolling for initiative (e.g. d20+3)
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3.10"
 
 [profile.release]
 lto = true
+codegen-units = 1
 strip = true
+opt-level = "z"
