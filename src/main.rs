@@ -1,48 +1,66 @@
 mod dice;
+mod encounter;
 
 use std::env;
-use std::process::ExitCode;
+use std::process;
 
-use dice::{DiceExpr, XorShift};
+use encounter::{Combatant, Encounter};
 
-fn print_usage() {
-    eprintln!("initiative - a tiny turn-order tracker for tabletop combat");
-    eprintln!();
-    eprintln!("USAGE:");
-    eprintln!("    initiative roll <DICE>    Roll a dice expression (e.g. d20+3)");
-    eprintln!("    initiative help           Show this message");
-}
+const USAGE: &str = "\
+Usage: initiative order <NAME=INIT[:MOD]>...
 
-fn cmd_roll(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("roll requires a dice expression, e.g. `initiative roll d20+3`".into());
-    }
-    // Allow `roll d20 + 3` as well as `roll d20+3`.
-    let input = args.join("");
-    let expr: DiceExpr = input.parse().map_err(|e| format!("{}", e))?;
-    let mut rng = XorShift::from_time();
-    let roll = expr.roll_with(&mut rng);
-    println!("{}", roll);
-    Ok(())
-}
+Examples:
+  initiative order Fighter=18 Goblin=12:2 Wizard=7";
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn parse_combatant(arg: &str) -> Result<Combatant, String> {
+    let (name, rest) = arg
+        .split_once('=')
+        .ok_or_else(|| format!("expected NAME=INIT, got '{}'", arg))?;
 
-    let result = match args.first().map(String::as_str) {
-        Some("roll") => cmd_roll(&args[1..]),
-        Some("help") | Some("-h") | Some("--help") | None => {
-            print_usage();
-            Ok(())
-        }
-        Some(other) => Err(format!("unknown command '{}'", other)),
+    let (init_str, mod_str) = match rest.split_once(':') {
+        Some((init, modifier)) => (init, Some(modifier)),
+        None => (rest, None),
     };
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("error: {}", msg);
-            ExitCode::FAILURE
+    let initiative: i32 = init_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid initiative '{}' for '{}'", init_str, name))?;
+
+    let modifier: i32 = match mod_str {
+        Some(m) => m
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid modifier '{}' for '{}'", m, name))?,
+        None => 0,
+    };
+
+    Ok(Combatant::new(name, initiative).with_modifier(modifier))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("order") => {
+            let mut encounter = Encounter::new();
+            for arg in &args[1..] {
+                let combatant = parse_combatant(arg)?;
+                encounter.add(combatant).map_err(|e| e.to_string())?;
+            }
+            print!("{}", encounter);
+            Ok(())
         }
+        Some("help") | Some("-h") | Some("--help") | None => {
+            println!("{}", USAGE);
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command '{}'\n\n{}", other, USAGE)),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Err(message) = run(&args) {
+        eprintln!("error: {}", message);
+        process::exit(1);
     }
 }
