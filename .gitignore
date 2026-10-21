@@ -1,12 +1,14 @@
-# Build artifacts
 /target
+**/*.rs.bk
 
 # Editor and OS files
 .idea/
 .vscode/
 *.swp
+*.swo
 .DS_Store
 
-# Local encounter saves used during development
+# Locally saved encounters (keep examples under examples/)
 /encounters/
 *.encounter.toml
+!examples/*.encounter.toml
