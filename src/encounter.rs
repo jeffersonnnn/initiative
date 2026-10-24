@@ -1,129 +1,129 @@
-//! Core encounter state: combatants and their turn order.
+use crate::condition::Condition;
 
-use std::cmp::Ordering;
-use std::fmt;
-
-/// A single participant in an encounter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Combatant {
     pub name: String,
     pub initiative: i32,
-    /// Initiative modifier, used to break ties between equal rolls.
-    pub modifier: i32,
+    pub conditions: Vec<Condition>,
 }
 
 impl Combatant {
     pub fn new(name: impl Into<String>, initiative: i32) -> Self {
-        Self { name: name.into(), initiative, modifier: 0 }
+        Combatant { name: name.into(), initiative, conditions: Vec::new() }
     }
 
-    pub fn with_modifier(mut self, modifier: i32) -> Self {
-        self.modifier = modifier;
-        self
-    }
-}
-
-impl fmt::Display for Combatant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:>3}  {}", self.initiative, self.name)
-    }
-}
-
-/// Errors that can occur while manipulating an encounter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EncounterError {
-    EmptyName,
-    DuplicateName(String),
-}
-
-impl fmt::Display for EncounterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EncounterError::EmptyName => write!(f, "combatant name cannot be empty"),
-            EncounterError::DuplicateName(name) => {
-                write!(f, "a combatant named '{}' is already in the encounter", name)
+    /// Ticks every condition once and returns those that expired.
+    fn tick_conditions(&mut self) -> Vec<Condition> {
+        let mut expired = Vec::new();
+        let mut kept = Vec::with_capacity(self.conditions.len());
+        for mut cond in self.conditions.drain(..) {
+            if cond.tick() {
+                expired.push(cond);
+            } else {
+                kept.push(cond);
             }
         }
+        self.conditions = kept;
+        expired
     }
 }
 
-impl std::error::Error for EncounterError {}
+/// A condition that ran out, along with who it belonged to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expired {
+    pub combatant: String,
+    pub condition: String,
+}
 
-/// An encounter holds combatants, always kept in turn order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Encounter {
-    combatants: Vec<Combatant>,
+    pub combatants: Vec<Combatant>,
+    pub current: usize,
+    pub round: u32,
 }
 
 impl Encounter {
     pub fn new() -> Self {
-        Self::default()
+        Encounter { combatants: Vec::new(), current: 0, round: 1 }
     }
 
-    /// Adds a combatant and re-sorts the turn order.
+    /// Adds a combatant and re-sorts the turn order, keeping the
+    /// current actor's turn intact.
+    pub fn add(&mut self, name: impl Into<String>, initiative: i32) {
+        let active = self.current().map(|c| c.name.clone());
+        self.combatants.push(Combatant::new(name, initiative));
+        // Stable sort keeps insertion order for ties.
+        self.combatants.sort_by(|a, b| b.initiative.cmp(&a.initiative));
+        if let Some(active) = active {
+            if let Some(idx) = self.index_of(&active) {
+                self.current = idx;
+            }
+        }
+    }
+
+    pub fn current(&self) -> Option<&Combatant> {
+        self.combatants.get(self.current)
+    }
+
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.combatants.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn add_condition(&mut self, target: &str, condition: Condition) -> Result<(), String> {
+        let idx = self.index_of(target).ok_or_else(|| format!("no combatant named '{}'", target))?;
+        self.combatants[idx].conditions.push(condition);
+        Ok(())
+    }
+
+    pub fn remove_condition(&mut self, target: &str, condition: &str) -> Result<(), String> {
+        let idx = self.index_of(target).ok_or_else(|| format!("no combatant named '{}'", target))?;
+        let conds = &mut self.combatants[idx].conditions;
+        let before = conds.len();
+        conds.retain(|c| !c.name.eq_ignore_ascii_case(condition));
+        if conds.len() == before {
+            return Err(format!("'{}' is not {}", target, condition));
+        }
+        Ok(())
+    }
+
+    /// Ends the current actor's turn and moves to the next one.
     ///
-    /// Names are compared case-insensitively to avoid accidental duplicates.
-    pub fn add(&mut self, combatant: Combatant) -> Result<(), EncounterError> {
-        let trimmed = combatant.name.trim();
-        if trimmed.is_empty() {
-            return Err(EncounterError::EmptyName);
-        }
-        if self.find(trimmed).is_some() {
-            return Err(EncounterError::DuplicateName(trimmed.to_string()));
-        }
-        let combatant = Combatant { name: trimmed.to_string(), ..combatant };
-        self.combatants.push(combatant);
-        self.sort();
-        Ok(())
-    }
-
-    /// Removes a combatant by name, returning it if present.
-    pub fn remove(&mut self, name: &str) -> Option<Combatant> {
-        let index = self
-            .combatants
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(name.trim()))?;
-        Some(self.combatants.remove(index))
-    }
-
-    pub fn find(&self, name: &str) -> Option<&Combatant> {
-        self.combatants.iter().find(|c| c.name.eq_ignore_ascii_case(name))
-    }
-
-    pub fn combatants(&self) -> &[Combatant] {
-        &self.combatants
-    }
-
-    pub fn len(&self) -> usize {
-        self.combatants.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.combatants.is_empty()
-    }
-
-    /// Sorts by initiative (high first), then modifier (high first).
-    /// The sort is stable, so remaining ties keep insertion order.
-    fn sort(&mut self) {
-        self.combatants.sort_by(turn_order);
-    }
-}
-
-fn turn_order(a: &Combatant, b: &Combatant) -> Ordering {
-    b.initiative
-        .cmp(&a.initiative)
-        .then_with(|| b.modifier.cmp(&a.modifier))
-}
-
-impl fmt::Display for Encounter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// Conditions on the outgoing actor tick down at the end of their turn,
+    /// so "stunned for 2 rounds" lasts through two of that actor's turns.
+    /// Returns any conditions that expired as a result.
+    pub fn next_turn(&mut self) -> Vec<Expired> {
         if self.combatants.is_empty() {
-            return writeln!(f, "(no combatants)");
+            return Vec::new();
         }
-        for combatant in &self.combatants {
-            writeln!(f, "{}", combatant)?;
+        let actor = &mut self.combatants[self.current];
+        let name = actor.name.clone();
+        let expired = actor
+            .tick_conditions()
+            .into_iter()
+            .map(|c| Expired { combatant: name.clone(), condition: c.name })
+            .collect();
+
+        self.current += 1;
+        if self.current >= self.combatants.len() {
+            self.current = 0;
+            self.round += 1;
         }
-        Ok(())
+        expired
+    }
+
+    /// Steps back one turn. Expired conditions are not restored.
+    pub fn prev_turn(&mut self) {
+        if self.combatants.is_empty() {
+            return;
+        }
+        if self.current == 0 {
+            if self.round > 1 {
+                self.round -= 1;
+                self.current = self.combatants.len() - 1;
+            }
+        } else {
+            self.current -= 1;
+        }
     }
 }
 
@@ -131,46 +131,63 @@ impl fmt::Display for Encounter {
 mod tests {
     use super::*;
 
-    fn names(enc: &Encounter) -> Vec<&str> {
-        enc.combatants().iter().map(|c| c.name.as_str()).collect()
+    fn sample() -> Encounter {
+        let mut e = Encounter::new();
+        e.add("Goblin", 12);
+        e.add("Aria", 18);
+        e.add("Borin", 7);
+        e
     }
 
     #[test]
     fn sorts_by_initiative_descending() {
-        let mut enc = Encounter::new();
-        enc.add(Combatant::new("Goblin", 12)).unwrap();
-        enc.add(Combatant::new("Fighter", 18)).unwrap();
-        enc.add(Combatant::new("Wizard", 7)).unwrap();
-        assert_eq!(names(&enc), vec!["Fighter", "Goblin", "Wizard"]);
+        let e = sample();
+        let names: Vec<_> = e.combatants.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Aria", "Goblin", "Borin"]);
     }
 
     #[test]
-    fn breaks_ties_with_modifier_then_insertion_order() {
-        let mut enc = Encounter::new();
-        enc.add(Combatant::new("A", 10).with_modifier(1)).unwrap();
-        enc.add(Combatant::new("B", 10).with_modifier(3)).unwrap();
-        enc.add(Combatant::new("C", 10).with_modifier(1)).unwrap();
-        assert_eq!(names(&enc), vec!["B", "A", "C"]);
+    fn next_turn_wraps_and_increments_round() {
+        let mut e = sample();
+        e.next_turn();
+        e.next_turn();
+        e.next_turn();
+        assert_eq!(e.round, 2);
+        assert_eq!(e.current().unwrap().name, "Aria");
     }
 
     #[test]
-    fn rejects_duplicate_and_empty_names() {
-        let mut enc = Encounter::new();
-        enc.add(Combatant::new("Orc", 5)).unwrap();
+    fn timed_condition_expires_after_actor_turns() {
+        let mut e = sample();
+        e.add_condition("aria", Condition::timed("stunned", 2)).unwrap();
+
+        // Round 1: Aria's turn ends, 1 round left.
+        assert!(e.next_turn().is_empty());
+        e.next_turn();
+        e.next_turn();
+
+        // Round 2: Aria's turn ends, condition expires.
+        let expired = e.next_turn();
         assert_eq!(
-            enc.add(Combatant::new("orc", 9)),
-            Err(EncounterError::DuplicateName("orc".to_string()))
+            expired,
+            vec![Expired { combatant: "Aria".into(), condition: "stunned".into() }]
         );
-        assert_eq!(enc.add(Combatant::new("   ", 9)), Err(EncounterError::EmptyName));
-        assert_eq!(enc.len(), 1);
+        assert!(e.combatants[0].conditions.is_empty());
     }
 
     #[test]
-    fn removes_by_name() {
-        let mut enc = Encounter::new();
-        enc.add(Combatant::new("Rogue", 15)).unwrap();
-        assert!(enc.remove("ROGUE").is_some());
-        assert!(enc.is_empty());
-        assert!(enc.remove("Rogue").is_none());
+    fn prev_turn_does_not_go_before_round_one() {
+        let mut e = sample();
+        e.prev_turn();
+        assert_eq!(e.round, 1);
+        assert_eq!(e.current, 0);
+    }
+
+    #[test]
+    fn remove_condition_reports_missing() {
+        let mut e = sample();
+        assert!(e.remove_condition("Borin", "prone").is_err());
+        e.add_condition("Borin", Condition::indefinite("prone")).unwrap();
+        assert!(e.remove_condition("Borin", "PRONE").is_ok());
     }
 }
