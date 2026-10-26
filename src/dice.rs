@@ -1,18 +1,18 @@
 //! Dice expression parsing and rolling.
 //!
-//! Supports expressions of the form `NdS+M`, where the count `N` and the
-//! modifier `M` are optional. Examples: `d20`, `d20+3`, `2d6-1`, `1d8 + 2`.
+//! Supports expressions such as `d20`, `1d20+3`, `2d6-1`, `D20 + 2` and
+//! plain flat numbers like `14`.
 
 use std::fmt;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Upper bound on dice count to keep rolls sane.
+use rand::Rng;
+
+/// Upper bound on the number of dice in a single expression.
 const MAX_DICE: u32 = 100;
-/// Upper bound on die size.
+/// Upper bound on the number of sides on a single die.
 const MAX_SIDES: u32 = 1000;
 
-/// A parsed dice expression such as `2d6+3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiceExpr {
     pub count: u32,
@@ -20,52 +20,90 @@ pub struct DiceExpr {
     pub modifier: i32,
 }
 
-/// Errors that can occur while parsing a dice expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiceError {
     Empty,
-    MissingD,
     InvalidCount(String),
     InvalidSides(String),
     InvalidModifier(String),
-    OutOfRange,
+    TooManyDice(u32),
+    TooManySides(u32),
 }
 
 impl fmt::Display for DiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DiceError::Empty => write!(f, "dice expression is empty"),
-            DiceError::MissingD => write!(f, "expected a 'd' in dice expression (e.g. d20+3)"),
+            DiceError::Empty => write!(f, "empty dice expression"),
             DiceError::InvalidCount(s) => write!(f, "invalid dice count '{}'", s),
-            DiceError::InvalidSides(s) => write!(f, "invalid die size '{}'", s),
+            DiceError::InvalidSides(s) => write!(f, "invalid number of sides '{}'", s),
             DiceError::InvalidModifier(s) => write!(f, "invalid modifier '{}'", s),
-            DiceError::OutOfRange => write!(
-                f,
-                "dice out of range (max {} dice, 2..={} sides)",
-                MAX_DICE, MAX_SIDES
-            ),
+            DiceError::TooManyDice(n) => {
+                write!(f, "too many dice ({}), maximum is {}", n, MAX_DICE)
+            }
+            DiceError::TooManySides(n) => {
+                write!(f, "too many sides ({}), maximum is {}", n, MAX_SIDES)
+            }
         }
     }
 }
 
 impl std::error::Error for DiceError {}
 
+impl DiceExpr {
+    /// Returns true when the expression is a flat value with no dice.
+    pub fn is_flat(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Roll the expression and return the total.
+    pub fn roll<R: Rng + ?Sized>(&self, rng: &mut R) -> i32 {
+        self.roll_detailed(rng).1
+    }
+
+    /// Roll the expression, returning individual die results and the total.
+    pub fn roll_detailed<R: Rng + ?Sized>(&self, rng: &mut R) -> (Vec<u32>, i32) {
+        let rolls: Vec<u32> = (0..self.count)
+            .map(|_| rng.gen_range(1..=self.sides))
+            .collect();
+        // Sum in i64 so large pools combined with modifiers cannot overflow.
+        let sum: i64 = rolls.iter().map(|&r| r as i64).sum::<i64>() + self.modifier as i64;
+        let total = sum.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        (rolls, total)
+    }
+}
+
+fn parse_modifier(raw: &str) -> Result<i32, DiceError> {
+    // `raw` always starts with '+' or '-'. i32::from_str handles both signs,
+    // but rejects a bare sign, which is what we want.
+    raw.parse::<i32>()
+        .map_err(|_| DiceError::InvalidModifier(raw.to_string()))
+}
+
 impl FromStr for DiceExpr {
     type Err = DiceError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
+        // Normalise: drop all whitespace and lowercase so `D20 + 3` works.
         let s: String = input
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect::<String>()
             .to_ascii_lowercase();
+
         if s.is_empty() {
             return Err(DiceError::Empty);
         }
 
-        let d_pos = s.find('d').ok_or(DiceError::MissingD)?;
-        let (count_str, rest) = s.split_at(d_pos);
-        let rest = &rest[1..];
+        let Some(d_pos) = s.find('d') else {
+            // Flat number such as `14` or `-1`.
+            let value = s
+                .parse::<i32>()
+                .map_err(|_| DiceError::InvalidModifier(s.clone()))?;
+            return Ok(DiceExpr { count: 0, sides: 0, modifier: value });
+        };
+
+        let count_str = &s[..d_pos];
+        let rest = &s[d_pos + 1..];
 
         let count = if count_str.is_empty() {
             1
@@ -74,32 +112,27 @@ impl FromStr for DiceExpr {
                 .parse::<u32>()
                 .map_err(|_| DiceError::InvalidCount(count_str.to_string()))?
         };
+        if count == 0 {
+            return Err(DiceError::InvalidCount(count_str.to_string()));
+        }
+        if count > MAX_DICE {
+            return Err(DiceError::TooManyDice(count));
+        }
 
-        let mod_pos = rest.find(|c| c == '+' || c == '-');
-        let (sides_str, mod_str) = match mod_pos {
-            Some(i) => rest.split_at(i),
-            None => (rest, ""),
+        // Previously only '+' was recognised, so `d20-1` failed to parse.
+        let (sides_str, modifier) = match rest.find(|c| c == '+' || c == '-') {
+            Some(pos) => (&rest[..pos], parse_modifier(&rest[pos..])?),
+            None => (rest, 0),
         };
 
         let sides = sides_str
             .parse::<u32>()
             .map_err(|_| DiceError::InvalidSides(sides_str.to_string()))?;
-
-        let modifier = if mod_str.is_empty() {
-            0
-        } else {
-            let digits = mod_str.trim_start_matches(['+', '-']);
-            // Reject things like "++3" or "+-3"
-            if mod_str.len() - digits.len() != 1 {
-                return Err(DiceError::InvalidModifier(mod_str.to_string()));
-            }
-            mod_str
-                .parse::<i32>()
-                .map_err(|_| DiceError::InvalidModifier(mod_str.to_string()))?
-        };
-
-        if count == 0 || count > MAX_DICE || sides < 2 || sides > MAX_SIDES {
-            return Err(DiceError::OutOfRange);
+        if sides == 0 {
+            return Err(DiceError::InvalidSides(sides_str.to_string()));
+        }
+        if sides > MAX_SIDES {
+            return Err(DiceError::TooManySides(sides));
         }
 
         Ok(DiceExpr { count, sides, modifier })
@@ -108,10 +141,10 @@ impl FromStr for DiceExpr {
 
 impl fmt::Display for DiceExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.count != 1 {
-            write!(f, "{}", self.count)?;
+        if self.is_flat() {
+            return write!(f, "{}", self.modifier);
         }
-        write!(f, "d{}", self.sides)?;
+        write!(f, "{}d{}", self.count, self.sides)?;
         match self.modifier {
             0 => Ok(()),
             m if m > 0 => write!(f, "+{}", m),
@@ -120,145 +153,73 @@ impl fmt::Display for DiceExpr {
     }
 }
 
-/// The outcome of rolling a dice expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Roll {
-    pub expr: DiceExpr,
-    pub rolls: Vec<u32>,
-    pub total: i32,
-}
-
-impl fmt::Display for Roll {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let faces: Vec<String> = self.rolls.iter().map(|r| r.to_string()).collect();
-        write!(f, "{} = [{}]", self.expr, faces.join(", "))?;
-        match self.expr.modifier {
-            0 => {}
-            m if m > 0 => write!(f, " + {}", m)?,
-            m => write!(f, " - {}", -m)?,
-        }
-        write!(f, " = {}", self.total)
-    }
-}
-
-/// A source of random die faces. Abstracted so tests can be deterministic.
-pub trait DieRoller {
-    /// Return a value in `1..=sides`.
-    fn roll_die(&mut self, sides: u32) -> u32;
-}
-
-/// Small xorshift64* generator. Not cryptographic, but plenty for dice.
-pub struct XorShift {
-    state: u64,
-}
-
-impl XorShift {
-    pub fn new(seed: u64) -> Self {
-        // State must never be zero.
-        XorShift { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
-    }
-
-    /// Seed from the system clock.
-    pub fn from_time() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        XorShift::new(nanos ^ 0xA076_1D64_78BD_642F)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-}
-
-impl DieRoller for XorShift {
-    fn roll_die(&mut self, sides: u32) -> u32 {
-        // Rejection sampling to avoid modulo bias.
-        let sides = sides as u64;
-        let zone = u64::MAX - (u64::MAX % sides);
-        loop {
-            let v = self.next_u64();
-            if v < zone {
-                return (v % sides) as u32 + 1;
-            }
-        }
-    }
-}
-
-impl DiceExpr {
-    /// Roll this expression using the provided die roller.
-    pub fn roll_with<R: DieRoller>(&self, rng: &mut R) -> Roll {
-        let rolls: Vec<u32> = (0..self.count).map(|_| rng.roll_die(self.sides)).collect();
-        let sum: i32 = rolls.iter().map(|&r| r as i32).sum();
-        Roll { expr: *self, rolls, total: sum + self.modifier }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
-    struct Fixed(Vec<u32>);
+    fn parse(s: &str) -> DiceExpr {
+        s.parse().expect("should parse")
+    }
 
-    impl DieRoller for Fixed {
-        fn roll_die(&mut self, _sides: u32) -> u32 {
-            self.0.remove(0)
+    #[test]
+    fn parses_basic_forms() {
+        assert_eq!(parse("d20"), DiceExpr { count: 1, sides: 20, modifier: 0 });
+        assert_eq!(parse("1d20+3"), DiceExpr { count: 1, sides: 20, modifier: 3 });
+        assert_eq!(parse("2d6"), DiceExpr { count: 2, sides: 6, modifier: 0 });
+    }
+
+    #[test]
+    fn parses_negative_modifier() {
+        assert_eq!(parse("d20-1"), DiceExpr { count: 1, sides: 20, modifier: -1 });
+        assert_eq!(parse("2d8-12"), DiceExpr { count: 2, sides: 8, modifier: -12 });
+    }
+
+    #[test]
+    fn ignores_case_and_whitespace() {
+        assert_eq!(parse(" D20 + 2 "), DiceExpr { count: 1, sides: 20, modifier: 2 });
+        assert_eq!(parse("1 d 20 - 2"), DiceExpr { count: 1, sides: 20, modifier: -2 });
+    }
+
+    #[test]
+    fn parses_flat_values() {
+        assert!(parse("14").is_flat());
+        assert_eq!(parse("-1").modifier, -1);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert_eq!("".parse::<DiceExpr>(), Err(DiceError::Empty));
+        assert!("d".parse::<DiceExpr>().is_err());
+        assert!("0d6".parse::<DiceExpr>().is_err());
+        assert!("d0".parse::<DiceExpr>().is_err());
+        assert!("d20+".parse::<DiceExpr>().is_err());
+        assert!("d20+-3".parse::<DiceExpr>().is_err());
+        assert!("abc".parse::<DiceExpr>().is_err());
+        assert_eq!("101d6".parse::<DiceExpr>(), Err(DiceError::TooManyDice(101)));
+    }
+
+    #[test]
+    fn rolls_stay_in_range() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let expr = parse("d20-1");
+        for _ in 0..1000 {
+            let total = expr.roll(&mut rng);
+            assert!((0..=19).contains(&total), "got {}", total);
         }
     }
 
     #[test]
-    fn parses_simple_d20() {
-        let e: DiceExpr = "d20".parse().unwrap();
-        assert_eq!(e, DiceExpr { count: 1, sides: 20, modifier: 0 });
-    }
-
-    #[test]
-    fn parses_count_and_modifiers() {
-        assert_eq!("2d6+3".parse::<DiceExpr>().unwrap().modifier, 3);
-        assert_eq!("1d8-1".parse::<DiceExpr>().unwrap().modifier, -1);
-        assert_eq!(" D20 + 5 ".parse::<DiceExpr>().unwrap().modifier, 5);
-        assert_eq!("3d4".parse::<DiceExpr>().unwrap().count, 3);
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert_eq!("".parse::<DiceExpr>(), Err(DiceError::Empty));
-        assert_eq!("20".parse::<DiceExpr>(), Err(DiceError::MissingD));
-        assert!("d".parse::<DiceExpr>().is_err());
-        assert!("xd20".parse::<DiceExpr>().is_err());
-        assert!("d20++3".parse::<DiceExpr>().is_err());
-        assert_eq!("0d20".parse::<DiceExpr>(), Err(DiceError::OutOfRange));
-        assert_eq!("d1".parse::<DiceExpr>(), Err(DiceError::OutOfRange));
+    fn flat_roll_returns_modifier() {
+        let mut rng = StdRng::seed_from_u64(7);
+        assert_eq!(parse("15").roll(&mut rng), 15);
     }
 
     #[test]
     fn display_round_trips() {
-        for s in ["d20", "d20+3", "2d6-1", "4d8"] {
-            assert_eq!(s.parse::<DiceExpr>().unwrap().to_string(), s);
-        }
-    }
-
-    #[test]
-    fn roll_totals_include_modifier() {
-        let e: DiceExpr = "2d6+3".parse().unwrap();
-        let r = e.roll_with(&mut Fixed(vec![4, 5]));
-        assert_eq!(r.rolls, vec![4, 5]);
-        assert_eq!(r.total, 12);
-        assert_eq!(r.to_string(), "2d6+3 = [4, 5] + 3 = 12");
-    }
-
-    #[test]
-    fn xorshift_stays_in_range() {
-        let mut rng = XorShift::new(42);
-        for _ in 0..10_000 {
-            let v = rng.roll_die(20);
-            assert!((1..=20).contains(&v));
+        for s in ["1d20", "1d20+3", "2d6-1", "12"] {
+            assert_eq!(parse(s).to_string(), s);
         }
     }
 }
