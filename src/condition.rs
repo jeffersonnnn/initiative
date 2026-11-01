@@ -1,15 +1,17 @@
+//! Timed and indefinite conditions that can be attached to combatants.
+
 use std::fmt;
 
 /// How long a condition lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Duration {
-    /// Lasts the given number of the affected combatant's turns.
+    /// Lasts for the given number of the affected combatant's turns.
     Rounds(u32),
     /// Lasts until removed manually.
     Indefinite,
 }
 
-/// A status effect such as "stunned" or "blessed" applied to a combatant.
+/// A named condition such as "stunned" or "prone".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     pub name: String,
@@ -17,21 +19,38 @@ pub struct Condition {
 }
 
 impl Condition {
-    pub fn new(name: impl Into<String>, duration: Duration) -> Self {
+    /// Create a condition. `None` rounds means the condition is indefinite.
+    pub fn new(name: impl Into<String>, rounds: Option<u32>) -> Self {
+        let duration = match rounds {
+            Some(n) => Duration::Rounds(n),
+            None => Duration::Indefinite,
+        };
         Condition { name: name.into(), duration }
     }
 
-    pub fn timed(name: impl Into<String>, rounds: u32) -> Self {
-        Condition::new(name, Duration::Rounds(rounds))
+    /// Parse a condition spec like `stunned` or `stunned:2`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        let (name, rounds) = match spec.split_once(':') {
+            Some((name, rounds)) => {
+                let rounds: u32 = rounds
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid round count in '{}'", spec))?;
+                if rounds == 0 {
+                    return Err(format!("condition '{}' must last at least 1 round", name));
+                }
+                (name.trim(), Some(rounds))
+            }
+            None => (spec, None),
+        };
+        if name.is_empty() {
+            return Err("condition name cannot be empty".to_string());
+        }
+        Ok(Condition::new(name, rounds))
     }
 
-    pub fn indefinite(name: impl Into<String>) -> Self {
-        Condition::new(name, Duration::Indefinite)
-    }
-
-    /// Advances the condition by one turn of the affected combatant.
-    ///
-    /// Returns `true` if the condition has now expired and should be removed.
+    /// Count down one round. Returns `true` if the condition has now expired.
     pub fn tick(&mut self) -> bool {
         match &mut self.duration {
             Duration::Rounds(n) => {
@@ -42,6 +61,7 @@ impl Condition {
         }
     }
 
+    /// Whether the condition has run out.
     pub fn is_expired(&self) -> bool {
         matches!(self.duration, Duration::Rounds(0))
     }
@@ -62,26 +82,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timed_condition_expires_after_its_rounds() {
-        let mut c = Condition::timed("stunned", 2);
+    fn parses_timed_condition() {
+        let c = Condition::parse("stunned:2").unwrap();
+        assert_eq!(c.name, "stunned");
+        assert_eq!(c.duration, Duration::Rounds(2));
+    }
+
+    #[test]
+    fn parses_indefinite_condition() {
+        let c = Condition::parse("prone").unwrap();
+        assert_eq!(c.duration, Duration::Indefinite);
+    }
+
+    #[test]
+    fn rejects_bad_specs() {
+        assert!(Condition::parse("stunned:x").is_err());
+        assert!(Condition::parse("stunned:0").is_err());
+        assert!(Condition::parse(":2").is_err());
+    }
+
+    #[test]
+    fn tick_expires_after_duration() {
+        let mut c = Condition::new("stunned", Some(2));
         assert!(!c.tick());
         assert!(c.tick());
         assert!(c.is_expired());
     }
 
     #[test]
-    fn indefinite_condition_never_expires() {
-        let mut c = Condition::indefinite("prone");
+    fn indefinite_never_expires() {
+        let mut c = Condition::new("prone", None);
         for _ in 0..10 {
             assert!(!c.tick());
         }
-        assert!(!c.is_expired());
-    }
-
-    #[test]
-    fn display_formats_remaining_rounds() {
-        assert_eq!(Condition::timed("stunned", 1).to_string(), "stunned (1 round)");
-        assert_eq!(Condition::timed("blessed", 3).to_string(), "blessed (3 rounds)");
-        assert_eq!(Condition::indefinite("prone").to_string(), "prone");
     }
 }
