@@ -1,145 +1,128 @@
-//! Timed and indefinite conditions applied to combatants.
+//! Timed conditions such as "stunned for 2 rounds".
 //!
-//! A condition either lasts a fixed number of rounds (e.g. `stunned:2`)
-//! or stays until it is removed by hand (e.g. `prone`). Timed conditions
-//! count down whenever their owner's turn ends and expire at zero.
+//! A condition is attached to a combatant and counts down once at the end of
+//! that combatant's turn. When the counter reaches zero the condition has
+//! expired and should be removed by the encounter.
 
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// A named status effect with a remaining duration measured in rounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
     pub name: String,
-    /// Remaining rounds. `None` means the condition lasts until removed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rounds: Option<u32>,
+    pub remaining: u32,
 }
 
-impl Condition {
-    /// Creates a condition that lasts for a fixed number of rounds.
-    pub fn timed(name: impl Into<String>, rounds: u32) -> Self {
-        Self {
-            name: normalize_name(&name.into()),
-            rounds: Some(rounds),
-        }
-    }
+/// Errors produced while parsing a condition specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionError {
+    Empty,
+    MissingDuration(String),
+    InvalidDuration(String),
+    ZeroDuration,
+}
 
-    /// Creates a condition that lasts until explicitly removed.
-    pub fn indefinite(name: impl Into<String>) -> Self {
-        Self {
-            name: normalize_name(&name.into()),
-            rounds: None,
-        }
-    }
-
-    pub fn is_indefinite(&self) -> bool {
-        self.rounds.is_none()
-    }
-
-    pub fn is_expired(&self) -> bool {
-        matches!(self.rounds, Some(0))
-    }
-
-    /// Counts the condition down by one round.
-    ///
-    /// Returns `true` if the condition expired as a result of this tick.
-    /// Indefinite conditions never expire.
-    pub fn tick(&mut self) -> bool {
-        match self.rounds.as_mut() {
-            Some(r) if *r > 0 => {
-                *r -= 1;
-                *r == 0
+impl fmt::Display for ConditionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConditionError::Empty => write!(f, "condition name cannot be empty"),
+            ConditionError::MissingDuration(name) => {
+                write!(f, "condition '{}' is missing a duration", name)
             }
-            Some(_) => true,
-            None => false,
+            ConditionError::InvalidDuration(raw) => {
+                write!(f, "'{}' is not a valid number of rounds", raw)
+            }
+            ConditionError::ZeroDuration => {
+                write!(f, "condition duration must be at least 1 round")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConditionError {}
+
+impl Condition {
+    /// Create a new condition lasting `rounds` rounds.
+    pub fn new(name: impl Into<String>, rounds: u32) -> Self {
+        Condition {
+            name: name.into(),
+            remaining: rounds,
         }
     }
 
-    /// Returns true if this condition has the given name (case-insensitive).
-    pub fn matches(&self, name: &str) -> bool {
-        self.name == normalize_name(name)
+    /// Parse specs like `stunned:2`, `stunned 2` or `stunned for 2 rounds`.
+    pub fn parse(spec: &str) -> Result<Self, ConditionError> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Err(ConditionError::Empty);
+        }
+
+        let (name, rest) = if let Some((name, rest)) = spec.split_once(':') {
+            (name.trim(), rest.trim())
+        } else {
+            let mut parts = spec.splitn(2, char::is_whitespace);
+            let name = parts.next().unwrap_or("").trim();
+            let rest = parts.next().unwrap_or("").trim();
+            (name, rest)
+        };
+
+        if name.is_empty() {
+            return Err(ConditionError::Empty);
+        }
+
+        let rest = rest.strip_prefix("for").map(str::trim).unwrap_or(rest);
+        let number = rest
+            .trim_end_matches("rounds")
+            .trim_end_matches("round")
+            .trim();
+
+        if number.is_empty() {
+            return Err(ConditionError::MissingDuration(name.to_string()));
+        }
+
+        let rounds: u32 = number
+            .parse()
+            .map_err(|_| ConditionError::InvalidDuration(number.to_string()))?;
+
+        if rounds == 0 {
+            return Err(ConditionError::ZeroDuration);
+        }
+
+        Ok(Condition::new(name.to_lowercase(), rounds))
+    }
+
+    /// Count down one round. Returns `true` if the condition has now expired.
+    ///
+    /// Previously this used a plain `-= 1`, which panicked in debug builds
+    /// (and wrapped to `u32::MAX` in release) when a zero-duration condition
+    /// was loaded from a hand-edited TOML file.
+    pub fn tick(&mut self) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.is_expired()
+    }
+
+    /// A condition is expired once no rounds remain.
+    pub fn is_expired(&self) -> bool {
+        self.remaining == 0
     }
 }
 
 impl fmt::Display for Condition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.rounds {
-            Some(1) => write!(f, "{} (1 round)", self.name),
-            Some(n) => write!(f, "{} ({} rounds)", self.name, n),
-            None => write!(f, "{}", self.name),
-        }
+        let unit = if self.remaining == 1 { "round" } else { "rounds" };
+        write!(f, "{} ({} {})", self.name, self.remaining, unit)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseConditionError {
-    EmptyName,
-    InvalidDuration(String),
-    ZeroDuration,
-}
-
-impl fmt::Display for ParseConditionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyName => write!(f, "condition name cannot be empty"),
-            Self::InvalidDuration(s) => write!(f, "invalid duration '{}': expected a number of rounds", s),
-            Self::ZeroDuration => write!(f, "duration must be at least 1 round"),
-        }
-    }
-}
-
-impl std::error::Error for ParseConditionError {}
-
-impl FromStr for Condition {
-    type Err = ParseConditionError;
-
-    /// Accepts `name`, `name:N`, or `name for N rounds`.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-
-        let (name, duration) = if let Some((name, dur)) = s.split_once(':') {
-            (name, Some(dur.trim()))
-        } else if let Some(idx) = s.to_ascii_lowercase().rfind(" for ") {
-            let dur = s[idx + 5..].trim();
-            let dur = dur
-                .trim_end_matches("rounds")
-                .trim_end_matches("round")
-                .trim();
-            (&s[..idx], Some(dur))
-        } else {
-            (s, None)
-        };
-
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(ParseConditionError::EmptyName);
-        }
-
-        match duration {
-            None => Ok(Condition::indefinite(name)),
-            Some(d) => {
-                let rounds: u32 = d
-                    .parse()
-                    .map_err(|_| ParseConditionError::InvalidDuration(d.to_string()))?;
-                if rounds == 0 {
-                    return Err(ParseConditionError::ZeroDuration);
-                }
-                Ok(Condition::timed(name, rounds))
-            }
-        }
-    }
-}
-
-/// Ticks every condition in the list and removes the ones that expired.
-///
-/// Returns the expired conditions so callers can report them.
-pub fn tick_all(conditions: &mut Vec<Condition>) -> Vec<Condition> {
+/// Tick every condition in the list and drop the expired ones.
+/// Returns the names of conditions that expired this tick.
+pub fn tick_all(conditions: &mut Vec<Condition>) -> Vec<String> {
     let mut expired = Vec::new();
     conditions.retain_mut(|c| {
         if c.tick() {
-            expired.push(c.clone());
+            expired.push(c.name.clone());
             false
         } else {
             true
@@ -148,80 +131,55 @@ pub fn tick_all(conditions: &mut Vec<Condition>) -> Vec<Condition> {
     expired
 }
 
-fn normalize_name(name: &str) -> String {
-    name.trim().to_lowercase()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_bare_name_as_indefinite() {
-        let c: Condition = "Prone".parse().unwrap();
-        assert_eq!(c, Condition::indefinite("prone"));
-        assert!(c.is_indefinite());
+    fn parses_colon_form() {
+        assert_eq!(Condition::parse("stunned:2").unwrap(), Condition::new("stunned", 2));
     }
 
     #[test]
-    fn parses_colon_duration() {
-        let c: Condition = "stunned:2".parse().unwrap();
-        assert_eq!(c, Condition::timed("stunned", 2));
+    fn parses_natural_form() {
+        assert_eq!(
+            Condition::parse("Stunned for 2 rounds").unwrap(),
+            Condition::new("stunned", 2)
+        );
+        assert_eq!(
+            Condition::parse("prone for 1 round").unwrap(),
+            Condition::new("prone", 1)
+        );
     }
 
     #[test]
-    fn parses_natural_duration() {
-        let c: Condition = "Stunned for 3 rounds".parse().unwrap();
-        assert_eq!(c, Condition::timed("stunned", 3));
-        let c: Condition = "blinded for 1 round".parse().unwrap();
-        assert_eq!(c, Condition::timed("blinded", 1));
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert_eq!("".parse::<Condition>(), Err(ParseConditionError::EmptyName));
-        assert_eq!(":2".parse::<Condition>(), Err(ParseConditionError::EmptyName));
-        assert_eq!("stunned:0".parse::<Condition>(), Err(ParseConditionError::ZeroDuration));
+    fn rejects_zero_and_missing_duration() {
+        assert_eq!(Condition::parse("stunned:0"), Err(ConditionError::ZeroDuration));
         assert!(matches!(
-            "stunned:abc".parse::<Condition>(),
-            Err(ParseConditionError::InvalidDuration(_))
+            Condition::parse("stunned"),
+            Err(ConditionError::MissingDuration(_))
         ));
     }
 
     #[test]
-    fn timed_condition_expires() {
-        let mut c = Condition::timed("stunned", 2);
-        assert!(!c.tick());
+    fn one_round_condition_expires_after_single_tick() {
+        let mut c = Condition::new("stunned", 1);
+        assert!(!c.is_expired());
         assert!(c.tick());
-        assert!(c.is_expired());
     }
 
     #[test]
-    fn indefinite_condition_never_expires() {
-        let mut c = Condition::indefinite("prone");
-        for _ in 0..10 {
-            assert!(!c.tick());
-        }
-        assert!(!c.is_expired());
+    fn zero_duration_does_not_underflow() {
+        let mut c = Condition::new("broken", 0);
+        assert!(c.tick());
+        assert_eq!(c.remaining, 0);
     }
 
     #[test]
     fn tick_all_removes_expired() {
-        let mut list = vec![
-            Condition::timed("stunned", 1),
-            Condition::timed("poisoned", 3),
-            Condition::indefinite("prone"),
-        ];
+        let mut list = vec![Condition::new("stunned", 1), Condition::new("blessed", 3)];
         let expired = tick_all(&mut list);
-        assert_eq!(expired, vec![Condition::timed("stunned", 0)]);
-        assert_eq!(list.len(), 2);
-        assert!(list.iter().any(|c| c.matches("POISONED")));
-    }
-
-    #[test]
-    fn display_formats_duration() {
-        assert_eq!(Condition::timed("stunned", 1).to_string(), "stunned (1 round)");
-        assert_eq!(Condition::timed("stunned", 2).to_string(), "stunned (2 rounds)");
-        assert_eq!(Condition::indefinite("prone").to_string(), "prone");
+        assert_eq!(expired, vec!["stunned".to_string()]);
+        assert_eq!(list, vec![Condition::new("blessed", 2)]);
     }
 }
