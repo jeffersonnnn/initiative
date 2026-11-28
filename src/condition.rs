@@ -1,19 +1,15 @@
-//! Timed and indefinite conditions attached to combatants.
-//!
-//! A condition such as `stunned:2` lasts for two of its owner's turns. The
-//! remaining duration is decremented when the owner's turn *ends*. The
-//! condition is removed once the counter reaches zero. That way, "stunned for
-//! 2 rounds" really covers two full turns.
-
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+/// A status effect attached to a combatant, optionally limited to a number of rounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
     pub name: String,
-    /// Remaining rounds, or `None` for a condition that lasts until removed.
+    /// Remaining rounds before the condition expires. `None` means it lasts
+    /// until it is removed manually.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rounds: Option<u32>,
+    pub rounds_remaining: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,8 +23,8 @@ impl fmt::Display for ConditionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConditionError::EmptyName => write!(f, "condition name cannot be empty"),
-            ConditionError::InvalidDuration(s) => {
-                write!(f, "invalid condition duration '{}'", s)
+            ConditionError::InvalidDuration(raw) => {
+                write!(f, "invalid condition duration '{}'", raw)
             }
             ConditionError::ZeroDuration => {
                 write!(f, "condition duration must be at least 1 round")
@@ -40,81 +36,71 @@ impl fmt::Display for ConditionError {
 impl std::error::Error for ConditionError {}
 
 impl Condition {
-    pub fn new(name: impl Into<String>, rounds: Option<u32>) -> Self {
-        Condition {
-            name: name.into(),
-            rounds,
-        }
-    }
-
-    /// Parse a condition spec like `stunned`, `stunned:2` or `stunned 2`.
-    pub fn parse(spec: &str) -> Result<Self, ConditionError> {
-        let spec = spec.trim();
-        let (name, dur) = match spec.split_once(|c| c == ':' || c == ' ') {
-            Some((n, d)) => (n.trim(), Some(d.trim())),
-            None => (spec, None),
-        };
-
+    /// Create a timed condition. A duration of zero is rejected because it
+    /// would expire before ever taking effect.
+    pub fn timed(name: &str, rounds: u32) -> Result<Self, ConditionError> {
+        let name = name.trim();
         if name.is_empty() {
             return Err(ConditionError::EmptyName);
         }
-
-        let rounds = match dur {
-            None | Some("") => None,
-            Some(d) => {
-                let n: u32 = d
-                    .parse()
-                    .map_err(|_| ConditionError::InvalidDuration(d.to_string()))?;
-                if n == 0 {
-                    return Err(ConditionError::ZeroDuration);
-                }
-                Some(n)
-            }
-        };
-
-        Ok(Condition::new(name.to_lowercase(), rounds))
+        if rounds == 0 {
+            return Err(ConditionError::ZeroDuration);
+        }
+        Ok(Condition {
+            name: name.to_string(),
+            rounds_remaining: Some(rounds),
+        })
     }
 
-    /// Advance the condition by one of its owner's turns.
-    ///
-    /// Returns `true` if the condition has now expired. Indefinite
-    /// conditions never expire on their own. A zero duration (e.g. from a
-    /// hand-edited TOML file) is treated as already expired instead of
-    /// underflowing.
-    pub fn tick(&mut self) -> bool {
-        match self.rounds.as_mut() {
-            None => false,
-            Some(r) => {
-                *r = r.saturating_sub(1);
-                *r == 0
+    /// Create a condition that lasts until removed.
+    pub fn indefinite(name: &str) -> Result<Self, ConditionError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ConditionError::EmptyName);
+        }
+        Ok(Condition {
+            name: name.to_string(),
+            rounds_remaining: None,
+        })
+    }
+
+    /// Parse a condition from `name` or `name:rounds` (e.g. `stunned:2`).
+    pub fn parse(input: &str) -> Result<Self, ConditionError> {
+        match input.split_once(':') {
+            Some((name, rounds)) => {
+                let rounds = rounds.trim();
+                let parsed = rounds
+                    .parse::<u32>()
+                    .map_err(|_| ConditionError::InvalidDuration(rounds.to_string()))?;
+                Condition::timed(name, parsed)
             }
+            None => Condition::indefinite(input),
+        }
+    }
+
+    /// Advance the condition by one round. Returns `true` if it has expired.
+    ///
+    /// Uses saturating arithmetic so a condition that is somehow already at
+    /// zero (e.g. loaded from a hand-edited save file) expires instead of
+    /// wrapping around to `u32::MAX` and lingering forever.
+    pub fn tick(&mut self) -> bool {
+        match self.rounds_remaining.as_mut() {
+            Some(rounds) => {
+                *rounds = rounds.saturating_sub(1);
+                *rounds == 0
+            }
+            None => false,
         }
     }
 
     pub fn is_expired(&self) -> bool {
-        matches!(self.rounds, Some(0))
+        matches!(self.rounds_remaining, Some(0))
     }
-}
-
-/// Tick every condition in the list, removing and returning those that
-/// expired.
-pub fn tick_all(conditions: &mut Vec<Condition>) -> Vec<Condition> {
-    let mut expired = Vec::new();
-    let mut kept = Vec::with_capacity(conditions.len());
-    for mut c in conditions.drain(..) {
-        if c.tick() {
-            expired.push(c);
-        } else {
-            kept.push(c);
-        }
-    }
-    *conditions = kept;
-    expired
 }
 
 impl fmt::Display for Condition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.rounds {
+        match self.rounds_remaining {
             Some(1) => write!(f, "{} (1 round)", self.name),
             Some(n) => write!(f, "{} ({} rounds)", self.name, n),
             None => write!(f, "{}", self.name),
@@ -122,32 +108,55 @@ impl fmt::Display for Condition {
     }
 }
 
+/// Tick every condition in the list, removing and returning those that expired.
+pub fn tick_conditions(conditions: &mut Vec<Condition>) -> Vec<Condition> {
+    let mut expired = Vec::new();
+    let mut kept = Vec::with_capacity(conditions.len());
+    for mut condition in conditions.drain(..) {
+        if condition.is_expired() || condition.tick() {
+            expired.push(condition);
+        } else {
+            kept.push(condition);
+        }
+    }
+    *conditions = kept;
+    expired
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_timed_and_indefinite() {
-        assert_eq!(
-            Condition::parse("Stunned:2").unwrap(),
-            Condition::new("stunned", Some(2))
-        );
-        assert_eq!(
-            Condition::parse("prone").unwrap(),
-            Condition::new("prone", None)
-        );
-        assert_eq!(
-            Condition::parse("blinded 3").unwrap(),
-            Condition::new("blinded", Some(3))
-        );
+    fn parses_timed_condition() {
+        let c = Condition::parse("stunned:2").unwrap();
+        assert_eq!(c.name, "stunned");
+        assert_eq!(c.rounds_remaining, Some(2));
     }
 
     #[test]
-    fn rejects_bad_durations() {
+    fn parses_with_whitespace() {
+        let c = Condition::parse(" prone : 3 ").unwrap();
+        assert_eq!(c.name, "prone");
+        assert_eq!(c.rounds_remaining, Some(3));
+    }
+
+    #[test]
+    fn parses_indefinite_condition() {
+        let c = Condition::parse("blessed").unwrap();
+        assert_eq!(c.rounds_remaining, None);
+    }
+
+    #[test]
+    fn rejects_zero_duration() {
         assert_eq!(
             Condition::parse("stunned:0"),
             Err(ConditionError::ZeroDuration)
         );
+    }
+
+    #[test]
+    fn rejects_bad_duration_and_empty_name() {
         assert!(matches!(
             Condition::parse("stunned:x"),
             Err(ConditionError::InvalidDuration(_))
@@ -156,40 +165,33 @@ mod tests {
     }
 
     #[test]
-    fn two_round_condition_lasts_two_ticks() {
-        let mut c = Condition::new("stunned", Some(2));
-        assert!(!c.tick());
-        assert!(!c.is_expired());
-        assert!(c.tick());
-        assert!(c.is_expired());
+    fn expires_after_exact_rounds() {
+        let mut list = vec![Condition::timed("stunned", 2).unwrap()];
+        assert!(tick_conditions(&mut list).is_empty());
+        assert_eq!(list[0].rounds_remaining, Some(1));
+        let expired = tick_conditions(&mut list);
+        assert_eq!(expired.len(), 1);
+        assert!(list.is_empty());
     }
 
     #[test]
-    fn zero_duration_does_not_underflow() {
-        let mut c = Condition::new("stunned", Some(0));
-        assert!(c.tick());
-        assert_eq!(c.rounds, Some(0));
+    fn zero_round_condition_from_save_expires_instead_of_wrapping() {
+        let mut list = vec![Condition {
+            name: "dazed".to_string(),
+            rounds_remaining: Some(0),
+        }];
+        let expired = tick_conditions(&mut list);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].rounds_remaining, Some(0));
+        assert!(list.is_empty());
     }
 
     #[test]
     fn indefinite_never_expires() {
-        let mut c = Condition::new("prone", None);
+        let mut list = vec![Condition::indefinite("blessed").unwrap()];
         for _ in 0..10 {
-            assert!(!c.tick());
+            assert!(tick_conditions(&mut list).is_empty());
         }
-    }
-
-    #[test]
-    fn tick_all_removes_only_expired() {
-        let mut list = vec![
-            Condition::new("stunned", Some(1)),
-            Condition::new("prone", None),
-            Condition::new("poisoned", Some(3)),
-        ];
-        let expired = tick_all(&mut list);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].name, "stunned");
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[1].rounds, Some(2));
+        assert_eq!(list.len(), 1);
     }
 }
