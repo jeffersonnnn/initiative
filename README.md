@@ -1,83 +1,115 @@
 # initiative
 
-A tiny terminal turn-order tracker for tabletop RPG combat. Roll or enter initiative, step through turns, and let timed conditions like "stunned for 2 rounds" expire on their own so you can focus on the story.
+A tiny CLI turn-order tracker for tabletop RPG combat encounters.
+
+`initiative` keeps track of who goes next, which round you're in, who is
+stunned (and for how long), and how many hit points everyone has left, so
+you can focus on running the fight instead of juggling index cards.
+
+## Features
+
+- Add combatants with a fixed initiative value or a dice expression such as
+  `d20+3`; the turn order is sorted automatically.
+- Step forward and backward through turns with a round counter and a
+  highlighted current actor.
+- Timed conditions (`stunned for 2 rounds`) that expire on their own.
+- Simple hit point tracking with damage and healing.
+- Save and load encounters as plain TOML files so you can prep fights ahead
+  of time and reuse them across sessions.
 
 ## Installation
 
-Requires a recent stable Rust toolchain (install via [rustup](https://rustup.rs)).
-
 ```sh
-git clone https://github.com/your-name/initiative.git
-cd initiative
 cargo install --path .
 ```
 
-Or run it straight from the source tree with `cargo run --release`.
-
-## Usage
-
-Start a fresh encounter, or load a saved one:
+Or run it directly from a checkout:
 
 ```sh
-initiative
-initiative goblin-ambush.toml
+cargo run -- <command> [args]
 ```
 
-Then type commands at the prompt:
+## Quick start
+
+```sh
+# Start a fresh encounter and add some combatants
+initiative add Aria d20+3 --hp 24
+initiative add Borin 15 --hp 31
+initiative add "Goblin 1" d20+2 --hp 7
+initiative add "Goblin 2" d20+2 --hp 7
+
+# Show the current turn order
+initiative list
+
+# Advance to the next combatant
+initiative next
+```
+
+Example output of `initiative list`:
 
 ```text
-[round 1] > add Aria d20+3
-Aria rolled 17 (1d20: [14] +3)
-[round 1] > add Goblin Archer 2d6-1
-[round 1] > add Borin 12
-[round 1] > cond goblin stunned 2
-[round 1] > list
-[round 1] > next
-[round 1] > prev
-[round 1] > save goblin-ambush.toml
+Round 1
+> 19  Aria       24/24
+  15  Borin      31/31
+  12  Goblin 1    7/7
+   8  Goblin 2    7/7   [stunned: 2]
 ```
 
-### Commands
+The `>` marker shows whose turn it is.
+
+## Command reference
 
 | Command | Description |
-| --- | --- |
-| `add <name...> <init>` | Add a combatant. `<init>` is a number (`15`) or dice (`d20+3`, `2d6-1`) |
-| `rm <who>` | Remove a combatant |
-| `cond <who> <condition> <rounds>` | Apply a timed condition |
-| `uncond <who> <condition>` | Clear a condition early |
-| `next` / `n` | Advance to the next turn (bumps the round after the last actor) |
-| `prev` / `p` | Step back one turn |
-| `list` / `ls` | Show turn order with the current actor highlighted |
-| `save <file>` / `load <file>` | Persist or restore an encounter as TOML |
-| `reset` | Back to round 1, first actor |
-| `help`, `quit` | Self-explanatory |
+| ------- | ----------- |
+| `add <name> <init> [--hp N]` | Add a combatant. `<init>` is a number (`14`) or a dice expression (`d20+3`, `2d6-1`). |
+| `remove <name>` | Remove a combatant from the encounter. |
+| `list` | Print the turn order, current round and active combatant. |
+| `next` | Advance to the next turn. Wraps to a new round after the last combatant. |
+| `prev` | Step back one turn (useful when you skipped someone by mistake). |
+| `condition <name> <condition> <rounds>` | Apply a timed condition, e.g. `condition "Goblin 2" stunned 2`. |
+| `clear <name> <condition>` | Remove a condition early. |
+| `damage <name> <amount>` | Subtract hit points. HP never drops below zero. |
+| `heal <name> <amount>` | Restore hit points, capped at the combatant's maximum. |
+| `save <file>` | Write the current encounter to a TOML file. |
+| `load <file>` | Replace the current encounter with one loaded from a TOML file. |
+| `reset` | Clear all combatants and reset the round counter. |
 
-`<who>` may be the combatant's list number, full name, or a unique name prefix (case-insensitive).
+### Dice expressions
 
-### Condition timing
+Initiative accepts any expression of the form `[count]d<sides>[+|-modifier]`:
 
-A condition's counter ticks down at the **end of the affected combatant's turn**. `stunned 2` lasts through that creature's next two turns and is then removed automatically with a notice.
+- `d20` - roll one twenty-sided die
+- `d20+3` - roll a d20 and add 3
+- `2d6-1` - roll two six-sided dice and subtract 1
 
-### Encounter files
+Plain integers are used as-is. Ties are broken by insertion order, so the
+combatant added first goes first.
 
-Saved encounters are plain TOML, easy to hand-edit and reuse:
+### Conditions
 
-```toml
-round = 1
-turn = 0
+Conditions count down at the **start** of the affected combatant's turn.
+A condition applied with `2` rounds will be active for that combatant's next
+two turns and then expire automatically; `next` prints a short notice when a
+condition wears off. Stepping back with `prev` does not restore expired
+conditions.
 
-[[combatants]]
-name = "Aria"
-initiative = 17
-conditions = []
+## Saving encounters
 
-[[combatants]]
-name = "Goblin Archer"
-initiative = 9
+Encounters are stored as human-readable TOML. You can write them by hand to
+prepare a fight before the session. See
+[`docs/encounter-format.md`](docs/encounter-format.md) for the full format.
 
-[[combatants.conditions]]
-name = "stunned"
-rounds_left = 2
+```sh
+initiative save goblin-ambush.toml
+initiative load goblin-ambush.toml
+```
+
+## Development
+
+```sh
+cargo fmt
+cargo clippy
+cargo test
 ```
 
 ## License
