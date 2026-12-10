@@ -1,78 +1,77 @@
 # Encounter file format
 
-`initiative` saves and loads encounters as TOML. The format is intentionally
-small so encounters can be written or tweaked by hand.
+`initiative` saves encounters as TOML files. The format is intentionally simple
+so you can write encounters by hand before a session.
 
 ## Top-level fields
 
 | Field | Type | Required | Description |
 | ----- | ---- | -------- | ----------- |
-| `round` | integer | no (default `1`) | The current round number. |
-| `current` | integer | no (default `0`) | Zero-based index of the active combatant in the sorted turn order. |
-| `combatants` | array of tables | yes | The combatants in the encounter. |
+| `round` | integer | no (default `1`) | The current round number, starting at 1. |
+| `turn` | integer | no (default `0`) | Zero-based index into the sorted turn order. |
+| `combatants` | array of tables | no | The combatants in the encounter. |
 
 ## Combatant fields
 
-Each entry is written as a `[[combatants]]` table.
+Each `[[combatants]]` entry supports:
 
 | Field | Type | Required | Description |
 | ----- | ---- | -------- | ----------- |
-| `name` | string | yes | Display name. Must be unique within the encounter. |
-| `initiative` | integer | yes | The resolved initiative value. Dice are rolled before saving, so this is always a number. |
+| `name` | string | yes | Unique display name. |
+| `initiative` | integer | yes | Initiative value used for sorting. |
 | `hp` | integer | no | Current hit points. |
-| `max_hp` | integer | no | Maximum hit points. If omitted, defaults to `hp`. |
+| `max_hp` | integer | no | Maximum hit points. Defaults to `hp` if omitted. |
 | `conditions` | array of tables | no | Active timed conditions. |
+
+If neither `hp` nor `max_hp` is present, the combatant is shown without a hit
+point column and `damage` / `heal` have no effect on it.
 
 ## Condition fields
 
+Each `[[combatants.conditions]]` entry supports:
+
 | Field | Type | Required | Description |
 | ----- | ---- | -------- | ----------- |
-| `name` | string | yes | Condition label, e.g. `stunned`, `prone`, `blessed`. |
-| `rounds` | integer | yes | Remaining rounds. Conditions with `0` rounds are dropped on load. |
+| `name` | string | yes | Condition name, e.g. `stunned`. |
+| `rounds` | integer | yes | Remaining duration in rounds. Must be at least 1. |
 
 ## Example
 
 ```toml
 round = 2
-current = 1
+turn = 0
 
 [[combatants]]
 name = "Aria"
-initiative = 19
-hp = 18
-max_hp = 24
+initiative = 17
+hp = 24
+max_hp = 30
+
+[[combatants.conditions]]
+name = "blessed"
+rounds = 8
 
 [[combatants]]
-name = "Borin"
-initiative = 15
-hp = 31
-max_hp = 31
-
-[[combatants]]
-name = "Goblin 1"
-initiative = 12
-hp = 0
-max_hp = 7
-
-[[combatants]]
-name = "Goblin 2"
-initiative = 8
+name = "Goblin"
+initiative = 14
 hp = 7
-max_hp = 7
-conditions = [
-    { name = "stunned", rounds = 1 },
-]
+
+[[combatants.conditions]]
+name = "stunned"
+rounds = 1
+
+[[combatants]]
+name = "Bandit"
+initiative = 9
+hp = 11
+max_hp = 11
 ```
 
-## Prepping encounters by hand
+## Notes
 
-When writing an encounter before a session you usually don't know the
-initiative rolls yet. A common workflow is:
-
-1. Write the monsters with a placeholder `initiative = 0`.
-2. `initiative load` the file at the table.
-3. `initiative remove` and re-`add` each monster with its dice expression,
-   or add the player characters with their rolled values.
-
-Combatants are re-sorted by initiative on load, so the order of
-`[[combatants]]` tables in the file does not matter.
+- Combatants are re-sorted by initiative on load, so the order in the file does
+  not matter.
+- If `turn` is out of range after loading, it is reset to `0`.
+- Initiative is always stored as a resolved number. Dice expressions are rolled
+  when a combatant is added and are not saved.
+- Unknown fields are ignored, which lets you keep your own notes in the file.
